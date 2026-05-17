@@ -1,0 +1,579 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_NAME="cisco-vpn-auto"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/$APP_NAME"
+CONFIG_FILE="$CONFIG_DIR/config"
+DEFAULT_SERVICE="cisco-vpn-auto"
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+note() {
+  printf '%s\n' "$*" >&2
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  cisco-vpn setup
+  cisco-vpn connect [--host HOST] [--user USER] [--group GROUP] [--no-close-gui] [--no-reopen-gui]
+  cisco-vpn profiles
+  cisco-vpn close-gui
+  cisco-vpn open-gui
+  cisco-vpn disconnect
+  cisco-vpn status
+  cisco-vpn otp
+  cisco-vpn doctor
+
+One-time setup stores the VPN password and TOTP seed in macOS Keychain.
+No secrets are written to this repo or to the config file.
+
+Environment overrides:
+  CISCO_VPN_BIN              Cisco CLI path
+  CISCO_VPN_HOST             VPN server host
+  CISCO_VPN_USERNAME         VPN username
+  CISCO_VPN_GROUP            VPN group / profile selection, if prompted
+  CISCO_VPN_KEYCHAIN_SERVICE Keychain service name
+  CISCO_VPN_PASSWORD_ACCOUNT Keychain account for VPN password
+  CISCO_VPN_TOTP_ACCOUNT     Keychain account for TOTP seed
+  CISCO_VPN_EXTRA_RESPONSES  Optional newline-separated responses after OTP
+  CISCO_VPN_CLOSE_GUI        Quit Cisco GUI before connect, default: 1
+  CISCO_VPN_REOPEN_GUI       Open Cisco GUI after successful connect, default: 1
+  CISCO_VPN_CONNECT_RETRIES  Retries for transient Cisco GUI lock errors, default: 2
+EOF
+}
+
+find_vpn_bin() {
+  if [[ -n "${CISCO_VPN_BIN:-}" ]]; then
+    printf '%s\n' "$CISCO_VPN_BIN"
+  elif [[ -x /opt/cisco/secureclient/bin/vpn ]]; then
+    printf '%s\n' /opt/cisco/secureclient/bin/vpn
+  elif [[ -x /opt/cisco/anyconnect/bin/vpn ]]; then
+    printf '%s\n' /opt/cisco/anyconnect/bin/vpn
+  else
+    command -v vpn 2>/dev/null || true
+  fi
+}
+
+VPN_BIN="$(find_vpn_bin)"
+HOST=""
+USERNAME=""
+GROUP=""
+KEYCHAIN_SERVICE="$DEFAULT_SERVICE"
+PASSWORD_ACCOUNT=""
+TOTP_ACCOUNT=""
+EXTRA_RESPONSES=""
+CLOSE_GUI="1"
+REOPEN_GUI="1"
+CONNECT_RETRIES="2"
+CISCO_GUI_APP_NAME="Cisco Secure Client"
+CISCO_GUI_APP_PATH="/Applications/Cisco/Cisco Secure Client.app"
+CISCO_GUI_PROCESS_PATH="/Applications/Cisco/Cisco Secure Client.app/Contents/MacOS/Cisco Secure Client"
+GUI_CLOSED_BY_SCRIPT="0"
+
+load_config() {
+  [[ -f "$CONFIG_FILE" ]] || return 0
+
+  local line key value
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "${line:0:1}" == "#" ]] && continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    case "$key" in
+      VPN_BIN) VPN_BIN="$value" ;;
+      HOST) HOST="$value" ;;
+      USERNAME) USERNAME="$value" ;;
+      GROUP) GROUP="$value" ;;
+      KEYCHAIN_SERVICE) KEYCHAIN_SERVICE="$value" ;;
+      PASSWORD_ACCOUNT) PASSWORD_ACCOUNT="$value" ;;
+      TOTP_ACCOUNT) TOTP_ACCOUNT="$value" ;;
+      EXTRA_RESPONSES) EXTRA_RESPONSES="$value" ;;
+      CLOSE_GUI) CLOSE_GUI="$value" ;;
+      REOPEN_GUI) REOPEN_GUI="$value" ;;
+      CONNECT_RETRIES) CONNECT_RETRIES="$value" ;;
+    esac
+  done < "$CONFIG_FILE"
+}
+
+apply_env() {
+  VPN_BIN="${CISCO_VPN_BIN:-$VPN_BIN}"
+  HOST="${CISCO_VPN_HOST:-$HOST}"
+  USERNAME="${CISCO_VPN_USERNAME:-$USERNAME}"
+  GROUP="${CISCO_VPN_GROUP:-$GROUP}"
+  KEYCHAIN_SERVICE="${CISCO_VPN_KEYCHAIN_SERVICE:-$KEYCHAIN_SERVICE}"
+  PASSWORD_ACCOUNT="${CISCO_VPN_PASSWORD_ACCOUNT:-$PASSWORD_ACCOUNT}"
+  TOTP_ACCOUNT="${CISCO_VPN_TOTP_ACCOUNT:-$TOTP_ACCOUNT}"
+  EXTRA_RESPONSES="${CISCO_VPN_EXTRA_RESPONSES:-$EXTRA_RESPONSES}"
+  CLOSE_GUI="${CISCO_VPN_CLOSE_GUI:-$CLOSE_GUI}"
+  REOPEN_GUI="${CISCO_VPN_REOPEN_GUI:-$REOPEN_GUI}"
+  CONNECT_RETRIES="${CISCO_VPN_CONNECT_RETRIES:-$CONNECT_RETRIES}"
+}
+
+write_config() {
+  mkdir -p "$CONFIG_DIR"
+  chmod 700 "$CONFIG_DIR"
+  {
+    printf 'VPN_BIN=%s\n' "$VPN_BIN"
+    printf 'HOST=%s\n' "$HOST"
+    printf 'USERNAME=%s\n' "$USERNAME"
+    printf 'GROUP=%s\n' "$GROUP"
+    printf 'KEYCHAIN_SERVICE=%s\n' "$KEYCHAIN_SERVICE"
+    printf 'PASSWORD_ACCOUNT=%s\n' "$PASSWORD_ACCOUNT"
+    printf 'TOTP_ACCOUNT=%s\n' "$TOTP_ACCOUNT"
+    printf 'EXTRA_RESPONSES=%s\n' "$EXTRA_RESPONSES"
+    printf 'CLOSE_GUI=%s\n' "$CLOSE_GUI"
+    printf 'REOPEN_GUI=%s\n' "$REOPEN_GUI"
+    printf 'CONNECT_RETRIES=%s\n' "$CONNECT_RETRIES"
+  } > "$CONFIG_FILE"
+  chmod 600 "$CONFIG_FILE"
+}
+
+prompt_default() {
+  local label="$1"
+  local default="$2"
+  local value
+
+  if [[ -n "$default" ]]; then
+    read -r -p "$label [$default]: " value
+    printf '%s\n' "${value:-$default}"
+  else
+    read -r -p "$label: " value
+    printf '%s\n' "$value"
+  fi
+}
+
+keychain_get() {
+  local account="$1"
+  security find-generic-password \
+    -s "$KEYCHAIN_SERVICE" \
+    -a "$account" \
+    -w 2>/dev/null
+}
+
+keychain_prompt_store() {
+  local account="$1"
+  local label="$2"
+
+  note ""
+  note "Enter $label when macOS asks for the password value."
+  security add-generic-password \
+    -U \
+    -s "$KEYCHAIN_SERVICE" \
+    -a "$account" \
+    -l "$KEYCHAIN_SERVICE ($account)" \
+    -D "application password" \
+    -w
+}
+
+truthy() {
+  case "${1:-}" in
+    1|true|TRUE|yes|YES|y|Y|on|ON) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+gui_pids() {
+  ps -axo pid=,args= |
+    awk -v app="$CISCO_GUI_PROCESS_PATH" 'index($0, app) { print $1 }'
+}
+
+cmd_close_gui() {
+  local pids waited
+  pids="$(gui_pids || true)"
+  [[ -n "$pids" ]] || return 0
+
+  GUI_CLOSED_BY_SCRIPT="1"
+  note "Closing $CISCO_GUI_APP_NAME so the CLI can acquire Cisco's connect capability..."
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
+  done <<< "$pids"
+
+  for waited in 1 2 3 4 5; do
+    sleep 1
+    pids="$(gui_pids || true)"
+    [[ -z "$pids" ]] && return 0
+  done
+
+  note "$CISCO_GUI_APP_NAME is still running; asking its process to exit."
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
+  done <<< "$pids"
+}
+
+cmd_open_gui() {
+  local waited
+
+  if [[ -d "$CISCO_GUI_APP_PATH" ]]; then
+    open "$CISCO_GUI_APP_PATH" >/dev/null 2>&1 || open -a "$CISCO_GUI_APP_NAME" >/dev/null 2>&1 || true
+  else
+    open -a "$CISCO_GUI_APP_NAME" >/dev/null 2>&1 || true
+  fi
+
+  for waited in 1 2 3 4 5; do
+    sleep 1
+    [[ -n "$(gui_pids || true)" ]] && return 0
+  done
+
+  note "Tried to open $CISCO_GUI_APP_NAME, but it did not appear in the process list."
+}
+
+python_bin() {
+  command -v python3 2>/dev/null || command -v python 2>/dev/null || true
+}
+
+profile_dirs() {
+  printf '%s\n' \
+    /opt/cisco/secureclient/vpn/profile \
+    /opt/cisco/anyconnect/profile
+}
+
+profiles_from_xml() {
+  local py
+  py="$(python_bin)"
+  [[ -n "$py" ]] || return 0
+
+  "$py" - "$@" <<'PY'
+import glob
+import os
+import sys
+import xml.etree.ElementTree as ET
+
+seen = set()
+for directory in sys.argv[1:]:
+    if not os.path.isdir(directory):
+        continue
+    for path in sorted(glob.glob(os.path.join(directory, "*.xml"))):
+        try:
+            root = ET.parse(path).getroot()
+        except ET.ParseError:
+            continue
+
+        for entry in root.findall(".//{*}HostEntry"):
+            def text(name):
+                elem = entry.find(f"{{*}}{name}")
+                return (elem.text or "").strip() if elem is not None else ""
+
+            host_name = text("HostName")
+            host_address = text("HostAddress")
+            user_group = text("UserGroup")
+            connect_host = host_name or host_address
+            if not connect_host:
+                continue
+
+            key = (connect_host, host_address, user_group, path)
+            if key in seen:
+                continue
+            seen.add(key)
+            print("\t".join([connect_host, host_address, user_group, path]))
+PY
+}
+
+profiles_from_cli() {
+  [[ -n "$VPN_BIN" && -x "$VPN_BIN" ]] || return 0
+  "$VPN_BIN" hosts 2>/dev/null |
+    sed -n 's/^[[:space:]]*>[[:space:]]*//p' |
+    awk 'NF { print $0 "\t\t\tCisco CLI" }'
+}
+
+list_profiles() {
+  {
+    profiles_from_xml $(profile_dirs)
+    profiles_from_cli
+  } | awk -F '\t' '
+      NF && !seen[$1]++ {
+        printf "%s", $1
+        if ($3 != "") {
+          printf "  group=%s", $3
+        }
+        if ($4 != "") {
+          printf "  source=%s", $4
+        }
+        printf "\n"
+      }
+    '
+}
+
+first_profile_host() {
+  {
+    profiles_from_xml $(profile_dirs)
+    profiles_from_cli
+  } | awk -F '\t' 'NF && host == "" { host = $1 } END { if (host != "") print host }'
+}
+
+totp_now() {
+  local secret="$1"
+  local py
+  py="$(python_bin)"
+  [[ -n "$py" ]] || die "python3 is required to generate TOTP codes"
+
+  TOTP_SECRET="$secret" "$py" - <<'PY'
+import base64
+import binascii
+import hashlib
+import hmac
+import os
+import struct
+import sys
+import time
+
+secret = os.environ["TOTP_SECRET"]
+normalized = "".join(secret.strip().split()).upper()
+missing_padding = len(normalized) % 8
+if missing_padding:
+    normalized += "=" * (8 - missing_padding)
+
+try:
+    key = base64.b32decode(normalized, casefold=True)
+except binascii.Error as exc:
+    print(f"invalid TOTP secret: {exc}", file=sys.stderr)
+    sys.exit(2)
+
+counter = int(time.time()) // 30
+msg = struct.pack(">Q", counter)
+digest = hmac.new(key, msg, hashlib.sha1).digest()
+offset = digest[-1] & 0x0F
+code_int = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+print(f"{code_int % 1_000_000:06d}")
+PY
+}
+
+require_config() {
+  [[ -n "$VPN_BIN" ]] || die "Cisco vpn CLI not found. Set CISCO_VPN_BIN or run setup."
+  [[ -x "$VPN_BIN" ]] || die "Cisco vpn CLI is not executable: $VPN_BIN"
+  [[ -n "$HOST" ]] || HOST="$(first_profile_host)"
+  [[ -n "$HOST" ]] || die "missing VPN host. Run setup or pass --host."
+  [[ -n "$USERNAME" ]] || die "missing VPN username. Run setup or pass --user."
+  [[ -n "$PASSWORD_ACCOUNT" ]] || PASSWORD_ACCOUNT="$USERNAME"
+  [[ -n "$TOTP_ACCOUNT" ]] || TOTP_ACCOUNT="$USERNAME-totp"
+}
+
+cmd_setup() {
+  [[ -n "$HOST" ]] || HOST="$(first_profile_host)"
+  VPN_BIN="$(prompt_default "Cisco vpn CLI path" "$VPN_BIN")"
+  HOST="$(prompt_default "VPN host" "$HOST")"
+  USERNAME="$(prompt_default "VPN username" "$USERNAME")"
+  GROUP="$(prompt_default "VPN group/profile (leave blank if not prompted)" "$GROUP")"
+  KEYCHAIN_SERVICE="$(prompt_default "Keychain service name" "$KEYCHAIN_SERVICE")"
+  PASSWORD_ACCOUNT="$(prompt_default "Keychain account for VPN password" "${PASSWORD_ACCOUNT:-$USERNAME}")"
+  TOTP_ACCOUNT="$(prompt_default "Keychain account for TOTP seed" "${TOTP_ACCOUNT:-$USERNAME-totp}")"
+  CLOSE_GUI="$(prompt_default "Close Cisco GUI before CLI connect? 1=yes, 0=no" "$CLOSE_GUI")"
+  REOPEN_GUI="$(prompt_default "Reopen Cisco GUI after successful connect? 1=yes, 0=no" "$REOPEN_GUI")"
+
+  [[ -n "$VPN_BIN" ]] || die "Cisco vpn CLI path cannot be empty"
+  [[ -n "$HOST" ]] || die "VPN host cannot be empty"
+  [[ -n "$USERNAME" ]] || die "VPN username cannot be empty"
+
+  write_config
+  keychain_prompt_store "$PASSWORD_ACCOUNT" "your VPN password"
+  keychain_prompt_store "$TOTP_ACCOUNT" "your TOTP seed/base32 secret"
+
+  note ""
+  note "Configured $APP_NAME."
+  note "Config: $CONFIG_FILE"
+  note "Try: $(basename "$0") connect"
+}
+
+cmd_profiles() {
+  local profiles
+  profiles="$(list_profiles)"
+  if [[ -z "$profiles" ]]; then
+    die "no Cisco VPN profiles found"
+  fi
+  printf '%s\n' "$profiles"
+}
+
+run_vpn_connect() {
+  if [[ -n "$GROUP" ]]; then
+    {
+      printf '%s\n' "$GROUP"
+      printf '%s\n' "$USERNAME"
+      printf '%s\n' "$password"
+      printf '%s\n' "$otp"
+      [[ -n "$EXTRA_RESPONSES" ]] && printf '%s\n' "$EXTRA_RESPONSES"
+    } | "$VPN_BIN" -s connect "$HOST"
+  else
+    {
+      printf '%s\n' "$USERNAME"
+      printf '%s\n' "$password"
+      printf '%s\n' "$otp"
+      [[ -n "$EXTRA_RESPONSES" ]] && printf '%s\n' "$EXTRA_RESPONSES"
+    } | "$VPN_BIN" -s connect "$HOST"
+  fi
+}
+
+connect_capability_locked() {
+  case "$1" in
+    *"Connect capability is unavailable"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+connect_output_succeeded() {
+  case "$1" in
+    *"notice: Connected to "*) return 0 ;;
+  esac
+
+  case "$1" in
+    *">> error:"*|*"error:"*) return 1 ;;
+  esac
+
+  case "$1" in
+    *"state: Connected"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+run_vpn_connect_with_retries() {
+  local attempt max_attempts output status
+  max_attempts=$((CONNECT_RETRIES + 1))
+
+  for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+    otp="$(totp_now "$totp_secret")"
+
+    if output="$(run_vpn_connect 2>&1)"; then
+      printf '%s\n' "$output"
+      return 0
+    else
+      status=$?
+      printf '%s\n' "$output"
+
+      if connect_output_succeeded "$output"; then
+        return 0
+      fi
+
+      if connect_capability_locked "$output" && [[ "$attempt" -lt "$max_attempts" ]]; then
+        note "Cisco GUI lock is still clearing; retrying in 3 seconds..."
+        cmd_close_gui
+        sleep 3
+        continue
+      fi
+
+      return "$status"
+    fi
+  done
+}
+
+cmd_connect() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --host) HOST="${2:-}"; shift 2 ;;
+      --user|--username) USERNAME="${2:-}"; shift 2 ;;
+      --group) GROUP="${2:-}"; shift 2 ;;
+      --close-gui) CLOSE_GUI="1"; shift ;;
+      --no-close-gui) CLOSE_GUI="0"; shift ;;
+      --reopen-gui) REOPEN_GUI="1"; shift ;;
+      --no-reopen-gui) REOPEN_GUI="0"; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown connect option: $1" ;;
+    esac
+  done
+
+  require_config
+
+  local password totp_secret otp
+  password="$(keychain_get "$PASSWORD_ACCOUNT")" || die "VPN password not found in Keychain for service '$KEYCHAIN_SERVICE', account '$PASSWORD_ACCOUNT'. Run setup."
+  totp_secret="$(keychain_get "$TOTP_ACCOUNT")" || die "TOTP seed not found in Keychain for service '$KEYCHAIN_SERVICE', account '$TOTP_ACCOUNT'. Run setup."
+
+  if truthy "$CLOSE_GUI"; then
+    cmd_close_gui
+    sleep 2
+  fi
+
+  note "Connecting to $HOST as $USERNAME..."
+
+  if run_vpn_connect_with_retries; then
+    if truthy "$REOPEN_GUI"; then
+      note "Opening $CISCO_GUI_APP_NAME..."
+      cmd_open_gui
+    fi
+  else
+    local status=$?
+    if [[ "$GUI_CLOSED_BY_SCRIPT" == "1" ]] && truthy "$REOPEN_GUI"; then
+      note "Connection command failed; reopening $CISCO_GUI_APP_NAME."
+      cmd_open_gui
+    fi
+    return "$status"
+  fi
+}
+
+cmd_disconnect() {
+  [[ -n "$VPN_BIN" ]] || die "Cisco vpn CLI not found. Set CISCO_VPN_BIN or run setup."
+  "$VPN_BIN" disconnect
+}
+
+cmd_status() {
+  [[ -n "$VPN_BIN" ]] || die "Cisco vpn CLI not found. Set CISCO_VPN_BIN or run setup."
+  "$VPN_BIN" state
+  "$VPN_BIN" stats
+}
+
+cmd_otp() {
+  [[ -n "$TOTP_ACCOUNT" ]] || TOTP_ACCOUNT="${USERNAME:-user}-totp"
+  local totp_secret
+  totp_secret="$(keychain_get "$TOTP_ACCOUNT")" || die "TOTP seed not found in Keychain for service '$KEYCHAIN_SERVICE', account '$TOTP_ACCOUNT'. Run setup."
+  totp_now "$totp_secret"
+}
+
+cmd_doctor() {
+  note "Config file: $CONFIG_FILE"
+  if [[ -f "$CONFIG_FILE" ]]; then
+    note "Config: found"
+  else
+    note "Config: missing"
+  fi
+
+  if [[ -n "$VPN_BIN" && -x "$VPN_BIN" ]]; then
+    note "Cisco CLI: $VPN_BIN"
+    "$VPN_BIN" -v || true
+  else
+    note "Cisco CLI: missing or not executable"
+  fi
+
+  local profiles
+  profiles="$(list_profiles || true)"
+  if [[ -n "$profiles" ]]; then
+    note "Profiles:"
+    printf '%s\n' "$profiles" >&2
+  else
+    note "Profiles: none found"
+  fi
+
+  if [[ -n "$PASSWORD_ACCOUNT" ]] && keychain_get "$PASSWORD_ACCOUNT" >/dev/null; then
+    note "VPN password: found in Keychain"
+  else
+    note "VPN password: missing from Keychain"
+  fi
+
+  if [[ -n "$TOTP_ACCOUNT" ]] && keychain_get "$TOTP_ACCOUNT" >/dev/null; then
+    note "TOTP seed: found in Keychain"
+  else
+    note "TOTP seed: missing from Keychain"
+  fi
+}
+
+main() {
+  load_config
+  apply_env
+
+  local cmd="${1:-connect}"
+  [[ $# -gt 0 ]] && shift
+
+  case "$cmd" in
+    setup) cmd_setup "$@" ;;
+    connect) cmd_connect "$@" ;;
+    profiles) cmd_profiles "$@" ;;
+    close-gui) cmd_close_gui "$@" ;;
+    open-gui) cmd_open_gui "$@" ;;
+    disconnect|down) cmd_disconnect "$@" ;;
+    status|state|stats) cmd_status "$@" ;;
+    otp) cmd_otp "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    -h|--help|help) usage ;;
+    *) die "unknown command: $cmd" ;;
+  esac
+}
+
+main "$@"
