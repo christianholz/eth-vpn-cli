@@ -176,8 +176,14 @@ truthy() {
 }
 
 gui_pids() {
-  ps -axo pid=,args= |
-    awk -v app="$CISCO_GUI_PROCESS_PATH" 'index($0, app) { print $1 }'
+  ps -axo pid=,comm= |
+    awk -v app="$CISCO_GUI_PROCESS_PATH" '
+      {
+        pid = $1
+        sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+        if ($0 == app) print pid
+      }
+    '
 }
 
 cmd_close_gui() {
@@ -479,7 +485,9 @@ cmd_connect() {
 
   if truthy "$CLOSE_GUI"; then
     cmd_close_gui
-    sleep 2
+    if [[ "$GUI_CLOSED_BY_SCRIPT" == "1" ]]; then
+      sleep 2
+    fi
   fi
 
   note "Connecting to $HOST as $USERNAME..."
